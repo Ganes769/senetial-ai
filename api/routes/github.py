@@ -159,6 +159,30 @@ async def github_sync():
         ) from error
 
 
+@router.post("/analyze")
+def github_analyze():
+    """
+    Run the Ollama GitHub agent:
+    sync → load new events → analyze → save discoveries.
+    """
+    try:
+        from agent.ingestion.github.github_agent import github_graph
+
+        result = github_graph.invoke({})
+        return {
+            "status": "ok" if not result.get("errors") else "failed",
+            "sync": result.get("sync_result"),
+            "events_analyzed": len(result.get("events") or []),
+            "discoveries_saved": result.get("saved_count") or 0,
+            "errors": result.get("errors") or [],
+        }
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=str(error),
+        ) from error
+
+
 @router.get("/stats")
 def github_stats():
     with engine.connect() as connection:

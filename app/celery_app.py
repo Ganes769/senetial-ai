@@ -37,6 +37,10 @@ celery_app.conf.update(
         "news-monitor-cycle": {
             "task": "agent.ingestion.tasks.run_news_monitor",
             "schedule": float(os.getenv("NEWS_POLL_INTERVAL_MINUTES", "15")) * 60.0,
-        }
+        },
+        "github-monitor-cycle": {
+            "task": "agent.ingestion.tasks.run_github_monitor",
+            "schedule": float(os.getenv("GITHUB_POLL_INTERVAL_MINUTES", "60")) * 60.0,
+        },
     },
 )
