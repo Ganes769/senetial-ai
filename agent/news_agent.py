@@ -19,6 +19,8 @@ from sqlalchemy import text
 
 from agent.ingestion.arxiv.arxiv import fetch_recent_papers
 from agent.ingestion.openai.openai import fetch_openai_news
+from agent.memory.embeddings import embed_texts, memory_text
+from agent.memory.store import DUP_THRESHOLD, RELATED_MIN, add_memories, search_memory
 from schema.schema import ItemAnalysis
 from app.database import engine
 
@@ -29,10 +31,21 @@ class NewsState(TypedDict, total=False):
     arxiv_result: dict
     openai_result: dict
     new_items: list
+    duplicates: list
+    memory_context: dict
     themes: list
     analyses: list
+    saved_items: list
     saved_count: int
+    memories_stored: int
     errors: list
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
 
 
 def _normalize_arxiv(papers: list) -> list:
@@ -111,6 +124,57 @@ def filter_new_items(state: NewsState) -> dict:
     return {"new_items": new_items}
 
 
+def recall_memory(state: NewsState) -> dict:
+    """Embed new items, drop near-duplicates, and attach related past memories."""
+    items = state.get("new_items", [])
+    errors = list(state.get("errors") or [])
+    if not items:
+        return {"new_items": [], "duplicates": [], "memory_context": {}}
+
+    try:
+        vectors = embed_texts([memory_text(i["title"], i["content"]) for i in items])
+    except Exception as e:
+        # Ollama down or model missing: continue without memory.
+        errors.append(f"memory: embedding failed: {type(e).__name__}: {e}")
+        return {"memory_context": {}, "duplicates": [], "errors": errors}
+
+    kept, duplicates, context = [], [], {}
+    for item, vec in zip(items, vectors):
+        # Near-duplicate of something earlier in this same batch?
+        twin = next((k for k in kept if _cosine(vec, k["embedding"]) >= DUP_THRESHOLD), None)
+        if twin:
+            duplicates.append({"external_id": item["external_id"], "title": item["title"],
+                               "duplicate_of": twin["external_id"], "where": "batch"})
+            continue
+
+        try:
+            related = search_memory(vec, k=5, kind="discovery", min_similarity=RELATED_MIN)
+        except Exception as e:
+            errors.append(f"memory: search failed: {type(e).__name__}: {e}")
+            related = []
+
+        if related and related[0]["similarity"] >= DUP_THRESHOLD:
+            duplicates.append({"external_id": item["external_id"], "title": item["title"],
+                               "duplicate_of": related[0]["ref_id"],
+                               "similarity": related[0]["similarity"], "where": "memory"})
+            continue
+
+        kept.append({**item, "embedding": vec})
+        context[item["external_id"]] = [
+            {
+                "title": r["title"],
+                "source": r["source_name"],
+                "date": str(r["created_at"])[:10],
+                "summary": (r["content"] or "")[:300],
+                "similarity": r["similarity"],
+            }
+            for r in related
+        ]
+
+    return {"new_items": kept, "duplicates": duplicates,
+            "memory_context": context, "errors": errors}
+
+
 def load_themes(state: NewsState) -> dict:
     with engine.connect() as conn:
         rows = conn.execute(
@@ -134,11 +198,24 @@ def analyze_items(state: NewsState) -> dict:
     analyses = []
     errors = list(state.get("errors") or [])
 
+    memory_context = state.get("memory_context") or {}
+
     for item in state.get("new_items", []):
+        related = memory_context.get(item["external_id"]) or []
+        memory_blob = (
+            json.dumps(related, ensure_ascii=False)
+            if related
+            else "None: this looks like a new topic."
+        )
         prompt = f"""You are Sentinel AI. Analyze this news/paper against active themes.
 
 Themes JSON:
 {theme_blob}
+
+Related past discoveries (from your memory):
+{memory_blob}
+If this item is a follow-up or update to one of those, say so in what_happened
+and explain what is new in why_it_matters.
 
 Item:
 title: {item['title']}
@@ -175,6 +252,7 @@ def save_discoveries(state: NewsState) -> dict:
         """
     )
     saved = 0
+    saved_items = []
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
         for row in state.get("analyses", []):
@@ -202,29 +280,62 @@ def save_discoveries(state: NewsState) -> dict:
             )
             if result.rowcount == 1:
                 saved += 1
-    return {"saved_count": saved}
+                saved_items.append(row)
+    return {"saved_count": saved, "saved_items": saved_items}
+
+
+def store_memories(state: NewsState) -> dict:
+    """Write saved discoveries into memory, reusing vectors from recall_memory."""
+    errors = list(state.get("errors") or [])
+    rows = []
+    for row in state.get("saved_items", []):
+        item, a = row["item"], row["analysis"]
+        rows.append({
+            "kind": "discovery",
+            "ref_id": item["external_id"],
+            "source_name": item["source_name"],
+            "title": item["title"],
+            "content": a.get("summary"),
+            "embedding": item.get("embedding"),  # None -> embedded in add_memories
+            "metadata": {
+                "category": a.get("category"),
+                "importance": a.get("importance"),
+                "url": item.get("url"),
+                "published_at": item.get("published_at"),
+            },
+        })
+    try:
+        stored = add_memories(rows)
+    except Exception as e:
+        errors.append(f"memory: store failed: {type(e).__name__}: {e}")
+        stored = 0
+    return {"memories_stored": stored, "errors": errors}
 
 
 def _has_new_items(state: NewsState) -> str:
-    return "load_themes" if state.get("new_items") else "end"
+    return "recall_memory" if state.get("new_items") else "end"
 
 
 builder = StateGraph(NewsState)
 builder.add_node("fetch_sources", fetch_sources)
 builder.add_node("filter_new_items", filter_new_items)
+builder.add_node("recall_memory", recall_memory)
 builder.add_node("load_themes", load_themes)
 builder.add_node("analyze_items", analyze_items)
 builder.add_node("save_discoveries", save_discoveries)
+builder.add_node("store_memories", store_memories)
 
 builder.set_entry_point("fetch_sources")
 builder.add_edge("fetch_sources", "filter_new_items")
 builder.add_conditional_edges(
     "filter_new_items",
     _has_new_items,
-    {"load_themes": "load_themes", "end": END},
+    {"recall_memory": "recall_memory", "end": END},
 )
+builder.add_edge("recall_memory", "load_themes")
 builder.add_edge("load_themes", "analyze_items")
 builder.add_edge("analyze_items", "save_discoveries")
-builder.add_edge("save_discoveries", END)
+builder.add_edge("save_discoveries", "store_memories")
+builder.add_edge("store_memories", END)
 
 news_graph = builder.compile()
