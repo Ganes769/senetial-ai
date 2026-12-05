@@ -17,6 +17,7 @@ from sqlalchemy import text
 from agent.ingestion.github.github_prompts import GITHUB_AGENT_PROMPT
 from agent.ingestion.github.github_tools import get_repository_info
 from agent.ingestion.github.service import sync_github
+from agent.memory.github_memory import sync_github_memory
 from app.database import engine
 from schema.schema import GitHubAnalysis
 
@@ -29,6 +30,7 @@ class GitHubAgentState(TypedDict, total=False):
     themes: list
     analyses: list
     saved_count: int
+    memory_sync: dict
     errors: list
 
 
@@ -233,8 +235,18 @@ def save_discoveries(state: GitHubAgentState) -> dict:
     return {"saved_count": saved}
 
 
+def update_memory(state: GitHubAgentState) -> dict:
+    """Embed new repos, events and GitHub discoveries so chat can use them."""
+    errors = list(state.get("errors") or [])
+    try:
+        return {"memory_sync": sync_github_memory(), "errors": errors}
+    except Exception as error:
+        errors.append(f"memory: {type(error).__name__}: {error}")
+        return {"memory_sync": {}, "errors": errors}
+
+
 def _has_events(state: GitHubAgentState) -> str:
-    return "load_themes" if state.get("events") else "end"
+    return "load_themes" if state.get("events") else "update_memory"
 
 
 builder = StateGraph(GitHubAgentState)
@@ -243,16 +255,18 @@ builder.add_node("load_unanalyzed_events", load_unanalyzed_events)
 builder.add_node("load_themes", load_themes)
 builder.add_node("analyze_events", analyze_events)
 builder.add_node("save_discoveries", save_discoveries)
+builder.add_node("update_memory", update_memory)
 
 builder.set_entry_point("sync_github_data")
 builder.add_edge("sync_github_data", "load_unanalyzed_events")
 builder.add_conditional_edges(
     "load_unanalyzed_events",
     _has_events,
-    {"load_themes": "load_themes", "end": END},
+    {"load_themes": "load_themes", "update_memory": "update_memory"},
 )
 builder.add_edge("load_themes", "analyze_events")
 builder.add_edge("analyze_events", "save_discoveries")
-builder.add_edge("save_discoveries", END)
+builder.add_edge("save_discoveries", "update_memory")
+builder.add_edge("update_memory", END)
 
 github_graph = builder.compile()
